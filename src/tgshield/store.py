@@ -51,6 +51,17 @@ class ShieldStore:
                 "CREATE INDEX IF NOT EXISTS idx_events_user_rule_time "
                 "ON shield_events(user_id, rule, timestamp)"
             )
+            # Users muted from triggering admin notifications. The shield
+            # still throttles them; admins just stop being pinged.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS muted_alerts (
+                    user_id  INTEGER PRIMARY KEY,
+                    muted_at TEXT NOT NULL,
+                    muted_by INTEGER
+                )
+                """
+            )
             conn.commit()
 
     # ----- blocklist -----
@@ -111,6 +122,45 @@ class ShieldStore:
             }
             for r in rows
         ]
+
+    # ----- alert muting -----
+
+    def is_alerts_muted(self, user_id: int) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM muted_alerts WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        return row is not None
+
+    def mute_alerts(self, user_id: int, *, by: Optional[int] = None) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO muted_alerts(user_id, muted_at, muted_by) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET "
+                "  muted_at = excluded.muted_at, "
+                "  muted_by = COALESCE(excluded.muted_by, muted_alerts.muted_by)",
+                (user_id, datetime.now().isoformat(), by),
+            )
+            conn.commit()
+
+    def unmute_alerts(self, user_id: int) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute(
+                "DELETE FROM muted_alerts WHERE user_id = ?", (user_id,)
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def clear_events(self, user_id: int) -> int:
+        """Wipe all rate-limit events for a user (e.g. after admin allows
+        them, so a stale window doesn't keep tripping). Returns rows deleted."""
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute(
+                "DELETE FROM shield_events WHERE user_id = ?", (user_id,)
+            )
+            conn.commit()
+            return cur.rowcount
 
     # ----- events / rate limiting -----
 

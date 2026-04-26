@@ -16,12 +16,17 @@ Admins (``admin_ids``) bypass all checks. Admin commands installed:
 from __future__ import annotations
 
 import logging
-from typing import Iterable, Optional
+from typing import Iterable
 
-from telegram import Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     TypeHandler,
@@ -83,6 +88,15 @@ class Shield:
             CommandHandler("shieldstats", self._cmd_stats, filters=admin_filter),
             group=ADMIN_GROUP,
         )
+        # Inline-button actions on the auto-block alert. Pattern:
+        # tgshield:<action>:<user_id>. Restricted to admin chat by handler.
+        application.add_handler(
+            CallbackQueryHandler(
+                self._on_alert_action,
+                pattern=r"^tgshield:(hardblock|mute|allow):\d+$",
+            ),
+            group=ADMIN_GROUP,
+        )
         logger.info(
             "tgshield installed: %d rules, mode=%s, %d admins",
             len(self.rules),
@@ -127,12 +141,11 @@ class Shield:
                         username=user.username,
                         reason=f"auto:{rule.name}",
                     )
-                if self.notify_admins_on_autoblock:
-                    await self._notify_admins(
-                        context,
-                        f"🛡 Shield blocked {user.id} "
-                        f"(@{user.username or 'no_username'}) — {reason}",
-                    )
+                if (
+                    self.notify_admins_on_autoblock
+                    and not self.store.is_alerts_muted(user.id)
+                ):
+                    await self._send_alert(context, user, reason)
                 await self._handle_blocked(update, context, reason=reason)
                 raise ApplicationHandlerStop
 
@@ -234,3 +247,93 @@ class Shield:
                 await context.bot.send_message(chat_id=aid, text=text)
             except Exception as e:
                 logger.debug("admin notify failed for %s: %s", aid, e)
+
+    async def _send_alert(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        user,
+        reason: str,
+    ) -> None:
+        """Send the auto-block alert with inline action buttons."""
+        text = (
+            f"🛡 Shield blocked {user.id} "
+            f"(@{user.username or 'no_username'})\n"
+            f"{reason}"
+        )
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "🚫 Hard-block",
+                        callback_data=f"tgshield:hardblock:{user.id}",
+                    ),
+                    InlineKeyboardButton(
+                        "🤐 Mute alerts",
+                        callback_data=f"tgshield:mute:{user.id}",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        "✅ Allow (false positive)",
+                        callback_data=f"tgshield:allow:{user.id}",
+                    ),
+                ],
+            ]
+        )
+        for aid in self.admin_ids:
+            try:
+                await context.bot.send_message(
+                    chat_id=aid, text=text, reply_markup=keyboard
+                )
+            except Exception as e:
+                logger.debug("admin alert failed for %s: %s", aid, e)
+
+    async def _on_alert_action(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handle the inline buttons on a shield alert."""
+        query = update.callback_query
+        actor = update.effective_user
+        if actor is None or actor.id not in self.admin_ids:
+            await query.answer("Not authorized.", show_alert=True)
+            return
+
+        # callback_data: tgshield:<action>:<user_id>
+        try:
+            _, action, uid_str = query.data.split(":", 2)
+            target_id = int(uid_str)
+        except (ValueError, AttributeError):
+            await query.answer("Bad payload.", show_alert=True)
+            return
+
+        if action == "hardblock":
+            self.store.block(
+                target_id, reason="admin:hardblock", by=actor.id
+            )
+            confirmation = f"🚫 Hard-blocked {target_id} (persistent)."
+        elif action == "mute":
+            self.store.mute_alerts(target_id, by=actor.id)
+            confirmation = (
+                f"🤐 Muted alerts for {target_id}. Throttling continues, "
+                "you won't be pinged again for this user."
+            )
+        elif action == "allow":
+            self.store.unblock(target_id)
+            self.store.unmute_alerts(target_id)
+            cleared = self.store.clear_events(target_id)
+            confirmation = (
+                f"✅ Allowed {target_id}: removed from blocklist, "
+                f"unmuted, cleared {cleared} rate-limit events."
+            )
+        else:
+            await query.answer("Unknown action.", show_alert=True)
+            return
+
+        await query.answer(confirmation[:200], show_alert=True)
+        # Strip the buttons so it can't be acted on twice.
+        try:
+            await query.edit_message_text(
+                f"{query.message.text}\n\n— {confirmation}"
+            )
+        except Exception as e:
+            logger.debug("alert edit failed: %s", e)
